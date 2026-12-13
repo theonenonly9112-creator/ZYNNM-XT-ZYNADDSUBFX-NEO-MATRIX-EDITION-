@@ -1,0 +1,101 @@
+name: Piece 1 - Engine host (32-bit)
+
+# 1) builds the ZynAddSubFX sound engine as libraries (no FLTK, no UI)
+# 2) builds + RUNS EngineSmokeTest (engine only, no JUCE) -> proves the sound engine works
+# 3) builds the JUCE 6.0.8 standalone app and VST3 (ZYNNM XT)
+#
+# Repo layout expected:
+#   src/  rtosc/  tlsf/  CMakeLists.txt ...   (the ZynAddSubFX source)
+#   zynnm/                                     (the new folder from this step)
+#   .github/workflows/build-engine-host.yml
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: juce-framework/JUCE
+          ref: 6.0.8
+          path: JUCE
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          install: >-
+            mingw-w64-i686-toolchain
+            mingw-w64-i686-cmake
+            mingw-w64-i686-ninja
+            mingw-w64-i686-fftw
+            mingw-w64-i686-mxml
+            mingw-w64-i686-zlib
+            mingw-w64-i686-liblo
+            zip
+
+      - name: Engine - turn off the network server (no firewall popup)
+        run: |
+          pattern='server = lo_server_new_with_proto(NULL, LO_UDP, liblo_error_cb);'
+          test "$(grep -cF "$pattern" src/Misc/MiddleWare.cpp)" = "1"
+          sed -i 's|server = lo_server_new_with_proto(NULL, LO_UDP, liblo_error_cb);|server = NULL; /* ZYNNM: no network server */|' src/Misc/MiddleWare.cpp
+          grep -n "server = NULL" src/Misc/MiddleWare.cpp
+
+      - name: Engine - configure
+        run: |
+          mkdir -p build && cd build
+          cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_C_FLAGS="-O2 -march=core2 -mtune=core2" \
+            -DCMAKE_CXX_FLAGS="-O2 -march=core2 -mtune=core2" \
+            -DGuiModule=off -DPaEnable=OFF \
+            -DJackEnable=OFF -DAlsaEnable=OFF -DOssEnable=OFF \
+            -DCompileTests=OFF -DDssiEnable=OFF
+
+      - name: Engine - build libraries
+        run: |
+          cd build
+          ninja zynaddsubfx_core zynaddsubfx_nio zynaddsubfx_gui_bridge rtosc rtosc-cpp
+          find . -name "*.a"
+
+      - name: Host - configure
+        run: |
+          cmake -S zynnm -B zynnm-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_CXX_FLAGS="-O2 -march=core2 -mtune=core2" \
+            -DJUCE_DIR="$(cygpath -m "$PWD/JUCE")" \
+            -DZYN_ROOT="$(cygpath -m "$PWD")" \
+            -DZYN_BUILD="$(cygpath -m "$PWD/build")"
+
+      - name: Host - build and RUN the engine smoke test
+        run: |
+          cmake --build zynnm-build --target EngineSmokeTest
+          ./zynnm-build/EngineSmokeTest.exe
+
+      - name: Host - build ZYNNM XT (standalone + VST3)
+        run: |
+          cmake --build zynnm-build
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp zynnm-build/EngineSmokeTest.exe out/
+          find zynnm-build -type f -name "*.exe" -path "*Standalone*" -exec cp {} out/ \;
+          find zynnm-build -type d -name "*.vst3" -exec cp -r {} out/ \;
+          ls -la out
+          cd out && zip -r ../zynnm-xt-piece1.zip .
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zynnm-xt-piece1
+          path: zynnm-xt-piece1.zip
