@@ -1,13 +1,13 @@
 name: Piece 1 - Engine host (32-bit)
 
-# 1) builds the ZynAddSubFX sound engine as libraries (no FLTK, no UI)
-# 2) builds + RUNS EngineSmokeTest (engine only, no JUCE) -> proves the sound engine works
-# 3) builds the JUCE 6.0.8 standalone app and VST3 (ZYNNM XT)
+# 1) builds fftw, mxml, liblo from source (MSYS2 no longer ships them for 32-bit)
+# 2) builds the ZynAddSubFX sound engine as libraries (no FLTK, no UI)
+# 3) builds + RUNS EngineSmokeTest (engine only, no JUCE)
+# 4) builds the JUCE 6.0.8 standalone app and VST3 (ZYNNM XT)
 #
-# Repo layout expected:
-#   src/  rtosc/  tlsf/  CMakeLists.txt ...   (the ZynAddSubFX source)
-#   zynnm/                                     (the new folder from this step)
-#   .github/workflows/build-engine-host.yml
+# Works with either:  the unpacked ZynAddSubFX source in the repo root (src/, rtosc/ ...)
+#                or:  the source zip file sitting in the repo root
+# The new "zynnm" folder must be in the repo root.
 
 on:
   workflow_dispatch:
@@ -15,9 +15,12 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 90
     defaults:
       run:
         shell: msys2 {0}
+    env:
+      CORE2_FLAGS: "-march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,37 +36,102 @@ jobs:
         with:
           msystem: MINGW32
           update: true
+          suppress-deprecation-warnings: msystem-mingw32
           install: >-
+            base-devel
+            curl
+            tar
+            bzip2
+            zip
+            unzip
             mingw-w64-i686-toolchain
             mingw-w64-i686-cmake
             mingw-w64-i686-ninja
-            mingw-w64-i686-fftw
-            mingw-w64-i686-mxml
             mingw-w64-i686-zlib
-            mingw-w64-i686-liblo
-            zip
+            mingw-w64-i686-pkgconf
+
+      - name: Build fftw
+        run: |
+          mkdir -p $HOME/deps && cd $HOME/deps
+          curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
+          tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
+          CFLAGS="${CORE2_FLAGS}" ./configure --prefix=/mingw32 --enable-static --disable-shared --enable-sse2 --with-our-malloc --disable-fortran
+          make -j4 && make install
+
+      - name: Build mxml
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
+          tar xzf mxml-2.12.tar.gz && cd mxml-2.12
+          CFLAGS="${CORE2_FLAGS} -include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
+          make libmxml.a
+          cp mxml.h /mingw32/include/
+          cp libmxml.a /mingw32/lib/
+          mkdir -p /mingw32/lib/pkgconfig
+          cat > /mingw32/lib/pkgconfig/mxml.pc <<PCEOF
+          prefix=/mingw32
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+          Name: mxml
+          Description: Mini-XML library
+          Version: 2.12
+          Libs: -L\${libdir} -lmxml
+          Cflags: -I\${includedir}
+          PCEOF
+
+      - name: Build liblo
+        env:
+          CFLAGS: "-march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -Wno-error=implicit-function-declaration -Wno-error=int-conversion"
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
+          tar xzf liblo-0.32.tar.gz && cd liblo-0.32
+          ./configure --prefix=/mingw32 --enable-static --disable-shared --disable-tests --disable-examples --disable-tools
+          make -j4 && make install
+
+      - name: Patch JUCE 6.0.8 for the new MinGW compiler
+        run: |
+          for f in JUCE/modules/juce_core/system/juce_StandardHeader.h JUCE/modules/juce_gui_basics/windows/juce_ComponentPeer.h; do
+            printf '#pragma once\n#include <cstdint>\n#include <utility>\n' | cat - "$f" > /tmp/patched.h
+            mv /tmp/patched.h "$f"
+          done
+          head -n 5 JUCE/modules/juce_core/system/juce_StandardHeader.h
+
+      - name: Find the ZynAddSubFX source and the zynnm folder
+        run: |
+          if [ -f src/Misc/MiddleWare.cpp ]; then
+            ROOT="$PWD"
+          else
+            ZIP=$(ls zynaddsubfx*.zip 2>/dev/null | head -n 1)
+            if [ -z "$ZIP" ]; then echo "ERROR: no ZynAddSubFX source found. Repo root contains:"; ls; exit 1; fi
+            mkdir -p source && unzip -q "$ZIP" -d source
+            F=$(find source -path '*/src/Misc/MiddleWare.cpp' | head -n 1)
+            if [ -z "$F" ]; then echo "ERROR: src/Misc/MiddleWare.cpp not found inside $ZIP"; exit 1; fi
+            ROOT=$(cd "$(dirname "$F")/../.." && pwd)
+          fi
+          echo "ZYN_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "Engine source: $ROOT"
+          if [ ! -f zynnm/CMakeLists.txt ]; then echo "ERROR: zynnm/CMakeLists.txt is missing from the repo root. Repo root contains:"; ls; exit 1; fi
+          echo "zynnm folder OK"
 
       - name: Engine - turn off the network server (no firewall popup)
         run: |
+          F="$ZYN_ROOT/src/Misc/MiddleWare.cpp"
           pattern='server = lo_server_new_with_proto(NULL, LO_UDP, liblo_error_cb);'
-          test "$(grep -cF "$pattern" src/Misc/MiddleWare.cpp)" = "1"
-          sed -i 's|server = lo_server_new_with_proto(NULL, LO_UDP, liblo_error_cb);|server = NULL; /* ZYNNM: no network server */|' src/Misc/MiddleWare.cpp
-          grep -n "server = NULL" src/Misc/MiddleWare.cpp
+          test "$(grep -cF "$pattern" "$F")" = "1"
+          sed -i 's|server = lo_server_new_with_proto(NULL, LO_UDP, liblo_error_cb);|server = NULL; /* ZYNNM: no network server */|' "$F"
+          grep -n "server = NULL" "$F"
 
-      - name: Engine - configure
+      - name: Engine - configure and build libraries
         run: |
           mkdir -p build && cd build
-          cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake "$ZYN_ROOT" -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_C_FLAGS="-O2 -march=core2 -mtune=core2" \
-            -DCMAKE_CXX_FLAGS="-O2 -march=core2 -mtune=core2" \
-            -DGuiModule=off -DPaEnable=OFF \
-            -DJackEnable=OFF -DAlsaEnable=OFF -DOssEnable=OFF \
+            -DCMAKE_C_FLAGS="${CORE2_FLAGS} -include stdint.h" \
+            -DCMAKE_CXX_FLAGS="${CORE2_FLAGS} -include cstdint" \
+            -DGuiModule=off -DDISABLE_GUI=ON -DNoUi=ON -DBuildForCore2=OFF \
+            -DPaEnable=OFF -DJackEnable=OFF -DAlsaEnable=OFF -DOssEnable=OFF \
             -DCompileTests=OFF -DDssiEnable=OFF
-
-      - name: Engine - build libraries
-        run: |
-          cd build
           ninja zynaddsubfx_core zynaddsubfx_nio zynaddsubfx_gui_bridge rtosc rtosc-cpp
           find . -name "*.a"
 
@@ -71,9 +139,9 @@ jobs:
         run: |
           cmake -S zynnm -B zynnm-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_CXX_FLAGS="-O2 -march=core2 -mtune=core2" \
+            -DCMAKE_CXX_FLAGS="${CORE2_FLAGS} -include cstdint -include utility -Wno-deprecated-declarations" \
             -DJUCE_DIR="$(cygpath -m "$PWD/JUCE")" \
-            -DZYN_ROOT="$(cygpath -m "$PWD")" \
+            -DZYN_ROOT="$(cygpath -m "$ZYN_ROOT")" \
             -DZYN_BUILD="$(cygpath -m "$PWD/build")"
 
       - name: Host - build and RUN the engine smoke test
@@ -83,7 +151,7 @@ jobs:
 
       - name: Host - build ZYNNM XT (standalone + VST3)
         run: |
-          cmake --build zynnm-build
+          cmake --build zynnm-build -j4
 
       - name: Collect
         run: |
