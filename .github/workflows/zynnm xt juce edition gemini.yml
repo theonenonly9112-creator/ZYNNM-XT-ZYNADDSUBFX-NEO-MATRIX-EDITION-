@@ -1,0 +1,179 @@
+name: Build Windows 32-bit (ZynAddSubFX 3.0.3 1:1 JUCE 6.0.8)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CORE2_FLAGS: "-march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601"
+      STATIC_LDFLAGS: "-static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          suppress-deprecation-warnings: msystem-mingw32
+          install: >-
+            base-devel
+            curl
+            tar
+            bzip2
+            zip
+            unzip
+            python
+            mingw-w64-i686-toolchain
+            mingw-w64-i686-cmake
+            mingw-w64-i686-ninja
+            mingw-w64-i686-zlib
+            mingw-w64-i686-pkgconf
+
+      - name: Build fftw
+        run: |
+          mkdir -p $HOME/deps && cd $HOME/deps
+          curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
+          tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
+          CFLAGS="${CORE2_FLAGS}" ./configure --prefix=/mingw32 --enable-static --disable-shared --enable-sse2 --with-our-malloc --disable-fortran
+          make -j4 && make install
+
+      - name: Build mxml
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
+          tar xzf mxml-2.12.tar.gz && cd mxml-2.12
+          CFLAGS="${CORE2_FLAGS} -include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
+          make libmxml.a
+          cp mxml.h /mingw32/include/
+          cp libmxml.a /mingw32/lib/
+          mkdir -p /mingw32/lib/pkgconfig
+          cat > /mingw32/lib/pkgconfig/mxml.pc <<PCEOF
+          prefix=/mingw32
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+          Name: mxml
+          Description: Mini-XML library
+          Version: 2.12
+          Libs: -L\${libdir} -lmxml
+          Cflags: -I\${includedir}
+          PCEOF
+
+      - name: Build liblo
+        env:
+          CFLAGS: "-march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -Wno-error=implicit-function-declaration -Wno-error=int-conversion"
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
+          tar xzf liblo-0.32.tar.gz && cd liblo-0.32
+          ./configure --prefix=/mingw32 --enable-static --disable-shared --disable-tests --disable-examples --disable-tools
+          make -j4 && make install
+
+      - name: Fetch & Patch JUCE 6.0.8
+        run: |
+          mkdir -p work && cd work
+          curl -fL https://github.com/juce-framework/JUCE/archive/refs/tags/6.0.8.tar.gz -o juce-6.0.8.tar.gz
+          tar xzf juce-6.0.8.tar.gz
+          python3 - <<'PYEOF'
+          for rel in [
+              "JUCE-6.0.8/modules/juce_core/system/juce_StandardHeader.h",
+              "JUCE-6.0.8/modules/juce_gui_basics/windows/juce_ComponentPeer.h",
+          ]:
+              with open(rel, "r", encoding="utf-8") as f:
+                  s = f.read()
+              prefix = "#pragma once\n#include <cstdint>\n#include <utility>\n"
+              if not s.startswith(prefix):
+                  with open(rel, "w", encoding="utf-8") as f:
+                      f.write(prefix + s)
+          PYEOF
+
+      - name: Unpack zynaddsubfx-3.0.3-juce6-1to1.zip
+        run: |
+          set -e
+          mkdir -p source
+          unzip -q zynaddsubfx-3.0.3-juce6-1to1.zip -d source
+
+      - name: Build ZynAddSubFX Core Static Library
+        run: |
+          set -e
+          mkdir -p work/build-zyn-core
+          cd work/build-zyn-core
+          cmake ../../source/zynaddsubfx-3.0.3-juce6-1to1 -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDISABLE_GUI=ON \
+            -DGuiModule=off \
+            -DNoUi=ON \
+            -DBuildForCore2=OFF \
+            -DCompileTests=OFF \
+            -DCMAKE_C_FLAGS="${CORE2_FLAGS} -include stdint.h" \
+            -DCMAKE_CXX_FLAGS="${CORE2_FLAGS} -include cstdint"
+          ninja zynaddsubfx_core rtosc rtosc-cpp
+
+      - name: Build 32-bit ZynAddSubFX 1:1 JUCE 6.0.8 (Standalone, VST3 & VST2)
+        run: |
+          set -e
+          WS_WIN=$(pwd -W)
+          MINGW_WIN=$(cygpath -m /mingw32)
+          ZYN_CORE_LIB=$(find work/build-zyn-core -name "libzynaddsubfx_core.a" | head -n 1)
+          RTOSC_LIB=$(find work/build-zyn-core -name "librtosc.a" | head -n 1)
+          RTOSC_CPP_LIB=$(find work/build-zyn-core -name "librtosc-cpp.a" | head -n 1)
+          mkdir -p work/build-zynnm-juce
+          cmake -S source/zynaddsubfx-3.0.3-juce6-1to1/zynnm-juce -B work/build-zynnm-juce -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DJUCE_DIR="${WS_WIN}/work/JUCE-6.0.8" \
+            -DZYN_CORE_LIB="${WS_WIN}/${ZYN_CORE_LIB}" \
+            -DRTOSC_LIB="${WS_WIN}/${RTOSC_LIB}" \
+            -DRTOSC_CPP_LIB="${WS_WIN}/${RTOSC_CPP_LIB}" \
+            -DZYN_CORE_BUILD_INCLUDE="${WS_WIN}/work/build-zyn-core/src" \
+            -DMINGW_PREFIX="${MINGW_WIN}" \
+            -DCMAKE_C_FLAGS="${CORE2_FLAGS} -include stdint.h -Wno-macro-redefined" \
+            -DCMAKE_CXX_FLAGS="${CORE2_FLAGS} -include cstdint -include utility -Wno-macro-redefined -Wno-deprecated-declarations" \
+            -DCMAKE_EXE_LINKER_FLAGS="${STATIC_LDFLAGS}" \
+            -DCMAKE_SHARED_LINKER_FLAGS="${STATIC_LDFLAGS}" \
+            -DCMAKE_MODULE_LINKER_FLAGS="${STATIC_LDFLAGS}"
+          cmake --build work/build-zynnm-juce -j4
+
+      - name: Collect files & Package
+        run: |
+          set -e
+          mkdir -p out out/vst out/vst3
+          copydeps() {
+            local file="$1" dest="$2"
+            for dll in $(objdump -p "$file" | grep "DLL Name" | awk '{print $3}'); do
+              if [ -f "/mingw32/bin/$dll" ] && [ ! -f "$dest/$dll" ]; then
+                cp "/mingw32/bin/$dll" "$dest/"
+                copydeps "/mingw32/bin/$dll" "$dest"
+              fi
+            done
+          }
+          EXE=$(find work/build-zynnm-juce -name "ZynAddSubFX.exe" | head -n 1)
+          [ -n "$EXE" ]
+          cp "$EXE" "out/ZynAddSubFX.exe"
+          copydeps "out/ZynAddSubFX.exe" out
+
+          VST3=$(find work/build-zynnm-juce -name "ZynAddSubFX.vst3" | head -n 1)
+          [ -n "$VST3" ] && cp -r "$VST3" out/vst3/
+
+          VST2=$(find work/build-zynnm-juce -path "*/VST/*" -name "*.dll" | head -n 1)
+          if [ -n "$VST2" ]; then
+            cp "$VST2" "out/vst/ZynAddSubFX.dll"
+            copydeps "out/vst/ZynAddSubFX.dll" out/vst
+          fi
+
+          cp -r source/zynaddsubfx-3.0.3-juce6-1to1/instruments out/ || true
+          cp -r source/zynaddsubfx-3.0.3-juce6-1to1/pixmaps out/ || true
+          strip --strip-debug "out/ZynAddSubFX.exe" 2>/dev/null || true
+          strip --strip-debug "out/vst/ZynAddSubFX.dll" 2>/dev/null || true
+          (cd out && zip -r ../ZynAddSubFX-3.0.3-juce6-win32.zip .)
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ZynAddSubFX-3.0.3-juce6-win32
+          path: ZynAddSubFX-3.0.3-juce6-win32.zip
